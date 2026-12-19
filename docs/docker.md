@@ -422,7 +422,19 @@ persists its favicon + internal cache across restarts. Commercial providers
 
 Point at an existing SearxNG instead of the bundled one with `TURNSTONE_SEARXNG_URL`,
 or narrow the engines via `tools.searxng_engines` in the admin Settings tab (e.g.
-`duckduckgo,wikipedia`).
+`braveapi,duckduckgo`).
+
+> **Engine configuration note.** The shared SearxNG instance on this host (the
+> `.env` / `settings.yml` at `/opt/docker-compose/open-webui+searxng`) is configured
+> to use the `braveapi` engine (Brave Search API, official JSON backend - clean
+> destination URLs, no HTML scraping, no rate-limit suspensions) via `BRAVE_API_KEY`
+> from the adjacent `.env` file. The old `brave` (HTML scrape) engine is disabled;
+> engines from this network that are CAPTCHA/banned (duckduckgo, bing, qwant) are
+> also disabled. If the underlying SearxNG image is upgraded, verify `braveapi`
+> remains available in its engine set.
+
+See the SearxNG `settings.yml` and `.env` at `/opt/docker-compose/open-webui+searxng/`
+for the live config.
 
 **SearxNG web UI.** Caddy can also serve SearxNG's own search/Preferences UI on a
 dedicated port. The dev stack publishes it at **`https://localhost:8444`** bound to
