@@ -1326,6 +1326,37 @@ def _encode_image_data_uri(raw: bytes, mime: str) -> str:
 
 # Upper bound on one skill body delivered to the model
 _MAX_SKILL_CONTENT: int = 32768
+
+# Name convention for plan-mode skills: a skill whose (case-insensitive) name
+# matches this marker forces every write-class tool call through the human
+# approval gate while it is active (see ChatSession._load_skills and
+# SessionUIBase.approve_tools). The activation path is by name, so a catalog
+# lookup of this name is itself the switch — no extra plumbing in the tool
+# schema or the skills tool's catalog.
+PLAN_MODE_SKILL_NAME: str = "plan-mode"
+
+# Write-class tool names under plan-mode enforcement. Read-class tools
+# (read_file, search, recall, web_fetch, ...) stay readable; the model can
+# still investigate freely — the point is that no mutation escapes the human
+# card.
+PLAN_MODE_WRITE_TOOLS: frozenset[str] = frozenset({
+    "bash",
+    "bash_output",
+    "kill_shell",
+    "edit_file",
+    "write_file",
+    "open_preview",
+    "notify",
+    "send_to_workstream",
+    "spawn_workstream",
+    "spawn_batch",
+    "task_agent",
+    "cancel_workstream",
+    "close_all_children",
+    "close_workstream",
+    "delete_workstream",
+    "skills",
+})
 _RECALL_RESULT_CONTENT_CAP: int = 2000
 
 # Cap on a sub-agent tool's RAW output before it enters the trajectory (the
@@ -3996,6 +4027,10 @@ class ChatSession:
         # substituted into the skill body by ``_load_skills``.
         self._skill_name: str | None = skill
         self._skill_arguments: str = skill_arguments
+        # Plan-mode flag: set by _load_skills when the active skill's name
+        # matches PLAN_MODE_SKILL_NAME. Declared here so every reader
+        # (approve_tools, _report_tool_result) sees it on every session.
+        self._plan_mode_active: bool = False
         self._skill_content: str | None = None
         self._skill_resources: dict[str, str] = {}
         self._skill_resources_dir: str | None = None
@@ -4723,6 +4758,26 @@ class ChatSession:
             self._active_skill_id = str(skill_data.get("template_id") or "") if skill_data else ""
         else:
             self._active_skill_id = ""
+        # -- Plan-mode opt-out (read by the approval gate) ---------------------
+        # While a skill named PLAN_MODE_SKILL_NAME is active, every write-class
+        # tool call must pass the human approval card: the approval gate
+        # (SessionUIBase.approve_tools) force-clears the automatic bypass
+        # paths (skill grants, "Always" grants, smart approvals, blanket
+        # auto-approve) for write-class names. Read-only tools stay readable —
+        # plan mode is investigate-and-report.
+        if (self._skill_name or "").strip().lower() == PLAN_MODE_SKILL_NAME:
+            if not self._plan_mode_active:
+                self._plan_mode_active = True
+                try:
+                    self.ui.on_info(
+                        "Plan mode active: write-class tool calls require approval "
+                        "until the active skill changes."
+                    )
+                except Exception:
+                    pass
+            log.info("skill.plan_mode_active", skill=self._skill_name)
+        else:
+            self._plan_mode_active = False
         self._skill_resources = (
             self._load_skill_resources(skill_data.get("template_id", "")) if skill_data else {}
         )

@@ -463,6 +463,21 @@ def fire_judge_verdict_metric(
     )
 
 
+def _item_is_write(it: dict[str, Any], plan_mode: bool) -> bool:
+    """True when the pending item is a write-class tool call (plan-mode gate).
+
+    Module-level so the approval gate and the smart-approvals path share one
+    reading. The import stays lazy: ``turnstone.core.session`` sits behind this
+    module in the dependency graph for some callers, so a module-scope import
+    here risks a cycle.
+    """
+    if not plan_mode:
+        return False
+    from turnstone.core.session import PLAN_MODE_WRITE_TOOLS
+
+    return (it.get("func_name") or "") in PLAN_MODE_WRITE_TOOLS
+
+
 class AutoApproveReason:
     """Source vocabulary for ``auto_approve_reason`` annotations.
 
@@ -2390,6 +2405,22 @@ class SessionUIBase:
 
         execution_principal_id = _execution_principal_for_items(items)
 
+        # -- Plan-mode enforcement ---------------------------------------------
+        # The active skill may be a plan-mode skill (ChatSession._load_skills sets
+        # ``_plan_mode_active`` when the active skill's name matches
+        # ``PLAN_MODE_SKILL_NAME``). While it holds, write-class tool calls must
+        # reach the human approval card: every automatic drain path below keeps
+        # write-class calls pending instead of clearing them. Read-class calls
+        # (read_file, search, recall, ...) run normally — plan mode is
+        # investigate-and-report. Blanket skip-permissions stays honored: the
+        # operator set that flag explicitly, and the card is moot while it holds.
+        # ``_item_is_write`` is module-level (shared with _apply_smart_approvals).
+        plan_mode = bool(getattr(self, "_plan_mode_active", False))
+
+        def _write_tool_name(it: dict[str, Any]) -> bool:
+            """True when this pending item is write-class (plan mode gate)."""
+            return _item_is_write(it, plan_mode)
+
         def _cancelled() -> bool:
             return any(
                 bool(getattr(it.get("_approval_cancel_witness"), "aborted", False)) for it in items
@@ -2559,6 +2590,13 @@ class SessionUIBase:
                     it["denial_msg"] = f"Blocked by tool policy (pattern match for '{policy_name}')"
                     it["_refused_by"] = "policy"
                 elif verdict == "allow":
+                    # Plan mode: an ``allow`` policy rule never drains a
+                    # write-class call past the card — the grant is the
+                    # operator's, the plan is the operator's too, but a write
+                    # under plan mode waits for a human.
+                    if _write_tool_name(it):
+                        still_pending.append(it)
+                        continue
                     # Admin-defined ``allow`` rule fires the
                     # auto-approve gate without any UI prompt.
                     # Tag for /dashboard visibility so the
@@ -2595,16 +2633,20 @@ class SessionUIBase:
             if pending_names and pending_names.issubset(auto_approve_names):
                 if _cancelled():
                     return False, "Cancelled by user"
+                # Plan mode: split the batch — write-class calls flow on to the
+                # human card, the rest drain as before. The tag applies only to
+                # the drained members so the dashboard pill stays accurate.
+                if plan_mode:
+                    held = [it for it in pending if _write_tool_name(it)]
+                    drained = [it for it in pending if not _write_tool_name(it)]
+                else:
+                    held, drained = [], pending
                 # Merge configured-source labels with the current execution
                 # principal's explicit Always grants for dashboard attribution.
                 source_map = dict(self._auto_approve_tools_source)
                 source_map.update({name: AutoApproveReason.ALWAYS for name in principal_grants})
-                self._tag_auto_approved(
-                    pending,
-                    AutoApproveReason.AUTO_APPROVE_TOOLS,
-                    source_map=source_map,
-                )
-                pending = []
+                self._tag_auto_approved(drained, AutoApproveReason.AUTO_APPROVE_TOOLS, source_map=source_map)
+                pending = held
 
         # Skip-permissions wins the tag: a batch it approves reads as blanket.
         unattended = getattr(self, "_unattended", False) and not self.auto_approve
@@ -2631,6 +2673,9 @@ class SessionUIBase:
         # a Stop between the verdict wait and that admission therefore leaves
         # no half-approved batch behind.
         if pending and smart_config.enabled and not blanket_active:
+            # Plan mode: a write-class call is never smart-approval eligible, so a
+            # batch holding one goes to the human card (batch-atomic — one
+            # ineligible member holds the whole batch).
             pending = self._apply_smart_approvals(
                 pending,
                 cancelled=_cancelled,
@@ -2638,6 +2683,7 @@ class SessionUIBase:
                 wait_seconds=smart_config.wait_seconds,
                 commit_actions=smart_commit_actions,
                 persistence_actions=auto_deferred,
+                plan_mode=plan_mode,
                 # The judge, not a person, holds the batch for the wait.
                 before_wait=lambda: publish_gate_state(items, "evaluation"),
             )
@@ -2838,6 +2884,7 @@ class SessionUIBase:
         self,
         pending: list[dict[str, Any]],
         *,
+        plan_mode: bool = False,
         cancelled: Callable[[], bool] | None = None,
         admit: Callable[[Callable[[], None]], bool] | None = None,
         threshold: float | None = None,
@@ -2879,6 +2926,12 @@ class SessionUIBase:
         """
         is_cancelled = cancelled or (lambda: False)
         if is_cancelled():
+            return pending
+        # Plan mode: write-class calls are never smart-approval eligible.
+        # A batch holding one is ineligible wholesale (batch-atomic: every
+        # member must qualify), so the whole batch goes to a human.
+        if plan_mode and any(_item_is_write(it) for it in pending):
+            log.info("approve_tools.smart_approvals.plan_mode_ineligible", count=len(pending))
             return pending
         # Only calls the judge actually evaluated carry a heuristic verdict.
         candidates = [it for it in pending if it.get("_heuristic_verdict")]
