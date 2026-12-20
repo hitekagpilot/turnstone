@@ -36,6 +36,78 @@ skill changes.
 Deactivating the skill (switching to any other skill) restores normal
 approval behavior for that session.
 
+## Using plan-mode
+
+### Turning it on and off
+
+There are two ways to set the active skill — both reach the same `set_skill()`
+call:
+
+**1. Slash command (operator-driven):**
+
+```
+/skill plan-mode
+```
+
+**2. Model-driven** — ask the agent to *"load the plan-mode skill"*. The model
+calls the `skills` tool, which routes to the same `set_skill()` call.
+
+**To turn it off:**
+
+```
+/skill clear
+```
+
+or ask the agent to switch to any other skill. Any change of active skill ends
+enforcement for that session.
+
+### Example session
+
+**Turn on:**
+
+```
+Operator: /skill plan-mode
+Agent:    Skill set: plan-mode
+          (session log: skill.plan_mode_active)
+          Plan mode active: write-class tool calls require approval until the
+          active skill changes.
+```
+
+Then ask something like: *"Find out why the nightly backup job is failing and
+fix it."* The agent investigates read-only and reports:
+
+> **Findings:** The backup job fails at 02:00 UTC with `rsync: exit code 12`
+> — the NAS share is unmounted at that time...
+>
+> **Proposed plan (1 command, please approve):**
+> `systemctl restart autofs && sleep 5 && /usr/local/bin/backup-nightly.sh`
+>
+> I won't run anything until you approve.
+
+If the agent attempts a write-class call anyway (e.g. `bash` or `edit_file`),
+the human approval card appears and nothing executes until you approve — the
+gate cannot be bypassed by saved "Approve + Always" grants. Read-only tools
+(file reads, search, `docker logs`) run without approval, so the investigation
+phase proceeds freely.
+
+**Turn off:**
+
+```
+Operator: /skill clear
+Agent:    Skill cleared.
+```
+
+Enforcement stops immediately; the next write-class tool call follows the
+session's normal approval policy.
+
+### Name matching — a common gotcha
+
+The skill name match is case-insensitive but otherwise exact. `Plan-Mode`
+matches fine, but anything that isn't `plan-mode` (e.g. `planmode`,
+`plan mode`, `plan_mode` without a skill registered under those exact names)
+will not trigger enforcement. If the skill doesn't seem to engage, check the
+name first.
+
 ## Part 1 — Installing the enforcement code
 
 ### Option A: fresh install from the fork (no patch step)
